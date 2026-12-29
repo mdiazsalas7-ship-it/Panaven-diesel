@@ -796,7 +796,7 @@ input.f:focus, select.f:focus, textarea.f:focus, .search input:focus{
         Descarga una copia de toda la información (clientes, productos, cotizaciones, ventas, abonos, gastos) en un archivo.
         Guárdala en un lugar seguro de vez en cuando.
       </p>
-      <button class="btn primary block" onclick="exportarRespaldo()">Descargar respaldo completo</button>
+      <button class="btn primary block" onclick="exportarRespaldo()">Descargar datos activos sin adjuntos</button>
       <button class="btn ghost block" style="margin-top:8px" onclick="restaurarRespaldo()">Restaurar desde un respaldo…</button>
     </div>
     <div class="card" id="cardUsuarios">
@@ -808,7 +808,11 @@ input.f:focus, select.f:focus, textarea.f:focus, .search input:focus{
       <div id="listaUsuarios"></div>
     </div>
     <div class="card" id="cardReset" style="border-color:rgba(220,38,38,.35)">
-      <h3 style="font-size:15px; margin-bottom:4px; color:var(--bad)">Zona peligrosa</h3>
+      <h3 style="font-size:15px; margin-bottom:4px; color:var(--bad)">Reinicio selectivo</h3>
+      <p>Archiva operaciones sin borrar sus adjuntos. Conserva clientes, proveedores, catálogo, personal y configuración.</p>
+      <button class="btn primary block" onclick="cortePanel(false)">Preparar opción A</button>
+      <button class="btn ghost block" onclick="cortePanel(true)">Restaurar corte anterior</button>
+      <hr><h3>Zona peligrosa</h3>
       <p style="color:var(--muted); font-size:13px; margin:0 0 10px">
         Borra <b>TODOS</b> los datos operativos (clientes, productos, cotizaciones, ventas, compras, gastos,
         empleados, cuentas y fotos de respaldo) para arrancar el sistema desde cero.
@@ -1148,9 +1152,71 @@ async function doLogout(){
   location.reload(); // arranque limpio en la pantalla de login
 }
 
+// Corte reversible de operaciones. No se eliminan documentos ni se reinicia la numeración.
+const corteOps = ['solicitudes','cotizaciones','pedidos','notas','facturas','ventas','gastos','compras'];
+const corteCampos = {productos:'stock',empleados:'adelantoSaldo',cuentas:'saldoInicial'};
+async function corteLeer(){
+  const groups = await Promise.all([...corteOps,...Object.keys(corteCampos)].map(async col=>{
+    const snap=await db.collection(col).get({source:'server'});
+    if(snap.metadata.hasPendingWrites || snap.metadata.fromCache) throw Error('Hay cambios pendientes o datos sin conexión.');
+    return snap.docs.map(d=>({col,ref:d.ref,data:d.data()}));
+  }));
+  return groups.flat();
+}
+function cortePlan(rows,undo){
+  const ids=new Set(rows.map(r=>r.data._corteA?.id).filter(Boolean));
+  if(undo ? ids.size!==1 : ids.size) throw Error('Verifica el estado del archivo antes de continuar.');
+  const ops=rows.filter(r=>corteOps.includes(r.col));
+  if(!ops.length || (undo && rows.some(r=>!r.data._corteA || r.data._corteA.count!==rows.length || (corteCampos[r.col] && r.data[corteCampos[r.col]]!==0)))) throw Error('No hay operaciones o ya hay movimientos nuevos. Requiere conciliación manual.');
+  if(rows.length>400) throw Error('Demasiados documentos para un solo corte.');
+  return rows;
+}
+function corteComparar(v){
+  if(Array.isArray(v))return v.map(corteComparar);
+  if(v && typeof v==='object')return Object.fromEntries(Object.keys(v).sort().map(k=>[k,corteComparar(v[k])]));
+  return v;
+}
+async function corteAplicar(rows,undo){
+  if(!puede('admin')) throw Error('Acceso restringido.');
+  cortePlan(rows,undo);
+  const id=new Date().toISOString(), del=firebase.firestore.FieldValue.delete();
+  await db.runTransaction(async tx=>{
+    const docs=await Promise.all(rows.map(r=>tx.get(r.ref)));
+    rows.forEach(({col,ref,data},i)=>{
+      if(!docs[i].exists || JSON.stringify(corteComparar(docs[i].data()))!==JSON.stringify(corteComparar(data))) throw Error('Datos modificados. Actualiza y revisa el corte.');
+      const campo=corteCampos[col], anterior=data._corteA;
+      const mark={id,por:auth.currentUser.uid,count:rows.length};
+      const patch={_corteA:undo?del:mark};
+      if(campo){
+        if(!undo && Object.hasOwn(data,campo)) mark.valor=data[campo];
+        patch[campo]=undo?(Object.hasOwn(anterior,'valor')?anterior.valor:del):0;
+      }
+      tx.update(ref,patch);
+    });
+  });
+}
+async function cortePanel(undo){
+  if(!puede('admin')) return;
+  try{
+    const rows=cortePlan(await corteLeer(),undo);
+    const resumen=[...corteOps,...Object.keys(corteCampos)].map(c=>c+' '+rows.filter(r=>r.col===c).length).join(' · ');
+    const texto=undo?'Restaurar las operaciones archivadas y sus saldos originales':'Archivar operaciones y poner en cero existencias, anticipos y saldos iniciales';
+    openModal(modalHead(undo?'Restaurar corte':'Reinicio selectivo',texto)+
+      '<p>'+esc(resumen)+'</p><p>Se conservan las fichas, los adjuntos y la numeración. Evita cambios desde otros equipos durante el corte. La restauración directa solo está disponible antes de nuevos movimientos.</p><button id="confirmarCorte" class="btn primary block">'+(undo?'Restaurar corte':'Archivar y poner en cero')+'</button>');
+    $('confirmarCorte').onclick=async function(){
+    this.disabled=true;
+    try{
+    await corteAplicar(rows,undo);
+    const check=await corteLeer();
+    const ok=check.length===rows.length && rows.every(r=>check.some(z=>z.ref.path===r.ref.path && (undo?(!z.data._corteA && (!corteCampos[r.col]||z.data[corteCampos[r.col]]===r.data._corteA.valor)):(z.data._corteA && (!corteCampos[r.col]||z.data[corteCampos[r.col]]===0)))));
+    closeModal();toast(ok?'Operación verificada.':'Revisar cambios simultáneos. No repitas la operación.',!ok);
+    }catch(e){closeModal();toast('Verifica el estado del corte. '+e.message,true);}
+    };
+  }catch(e){toast('Revisar antes de continuar. '+e.message,true);}
+}
 function listen(col, key, cb){
   db.collection(col).onSnapshot(snap=>{
-    S[key] = snap.docs.map(d=>({id:d.id, ...d.data()}));
+    S[key] = snap.docs.filter(d=>!corteOps.includes(col)||!d.data()._corteA).map(d=>{ const { _corteA, ...fields }=d.data();return {id:d.id,...fields}; });
     cb && cb();
     renderAll();
   }, e=>{ console.error(col, e); toast('Error de conexión con '+col, true); });
@@ -4193,7 +4259,7 @@ function exportarRespaldo(){
     exportado: new Date().toISOString(),
     config: S.config,
     clientes: S.clientes, proveedores: S.proveedores, productos: S.productos,
-    solicitudes: S.solicitudes, cotizaciones: S.cotizaciones, notas: S.notas,
+    solicitudes: S.solicitudes, cotizaciones: S.cotizaciones, pedidos: S.pedidos, facturas: S.facturas, notas: S.notas,
     ventas: S.ventas, gastos: S.gastos, compras: S.compras, empleados: S.empleados, cuentas: S.cuentas
   };
   // Las fechas de Firestore se convierten a texto legible
@@ -4376,6 +4442,8 @@ async function exportarMesExcel(){
 /* ===================== VACIAR EL SISTEMA (arrancar de cero) ===================== */
 async function vaciarSistema(){
   if(!puede('admin')) return;
+  if((await corteLeer()).some(r=>r.data._corteA))return toast('Hay un corte archivado. Vaciado bloqueado.',true);
+  if(!puede('admin')) return;
   if(!confirm('⚠️ Esto BORRA todos los datos operativos del sistema.\n\n¿Descargaste un respaldo? ¿Seguro que quieres continuar?')) return;
   const palabra = prompt('Última barrera: escribe BORRAR (en mayúsculas) para confirmar el vaciado total.');
   if(palabra !== 'BORRAR') return toast('Vaciado cancelado');
@@ -4439,6 +4507,8 @@ function restaurarRespaldo(){
 }
 
 async function ejecutarRestauracion(){
+  if(!puede('admin'))return;
+  if((await corteLeer()).some(r=>r.data._corteA))return toast('Hay un corte archivado. Revisa el histórico antes de importar.',true);
   const data = window._respaldo; if(!data) return;
   if(!confirm('Última confirmación: ¿restaurar el respaldo AHORA sobre la base de datos?')) return;
   const btn = $('btnRestaurar'); btn.disabled = true; btn.textContent = 'Restaurando…';
