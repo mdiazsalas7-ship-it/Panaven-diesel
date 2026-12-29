@@ -1226,8 +1226,9 @@ async function cortePanel(undo){
 }
 function listen(col, key, cb){
   db.collection(col).onSnapshot(snap=>{
+    if(col==="ventas")S.pagosHist=snap.docs.filter(d=>d.data().pagoHistoricoBs&&!d.data()._corteA).map(d=>d.data());
     if(col==="ventas")S.historicasBs=snap.docs.filter(d=>d.data().historicaBs&&!d.data()._corteA).map(d=>({id:d.id,...d.data()}));
-    S[key] = snap.docs.filter(d=>col!=="ventas"||!d.data().historicaBs).filter(d=>!corteOps.includes(col)||!d.data()._corteA).map(d=>{ const { _corteA, ...fields }=d.data();return {id:d.id,...fields}; });
+    S[key] = snap.docs.filter(d=>col!=="ventas"||(!d.data().historicaBs&&!d.data().pagoHistoricoBs)).filter(d=>!corteOps.includes(col)||!d.data()._corteA).map(d=>{ const { _corteA, ...fields }=d.data();return {id:d.id,...fields}; });
     cb && cb();
     renderAll();
   }, e=>{ console.error(col, e); toast('Error de conexión con '+col, true); });
@@ -3978,6 +3979,7 @@ function renderCaja(box){
         <button onclick="cambiarDia(1)" ${esHoy?'disabled':''} title="Día siguiente">›</button>
       </div>
     </div>
+    ${pagosBs(cajaDia).map(detalleGrupo).join('')}
     <div class="stat-grid" style="grid-template-columns:repeat(3,1fr)">
       <div class="stat"><small>Entró</small><b style="color:var(--ok)">${usd(entradas)}</b></div>
       <div class="stat"><small>Salió</small><b style="color:var(--bad)">${usd(salidas)}</b></div>
@@ -4237,10 +4239,82 @@ function histParse(rows){
     return {historicaBs:true,numero:String(r.numero),control:r.control,fecha:r.fecha,rif,contactoId:matches[0].id,contactoNombre:matches[0].nombre,moneda:'Bs',totalBs:r.totalBs,retencionBs:r.retencionBs,netoBs:r.netoBs,comprobante:r.comprobante,estadoPago:'pagada',saldoBs:'0.00',confirmacion:'Titular',conciliacion:'pendiente',estado:'historica',saldo:0};
   });
 }
+
+// Cobros históricos. Una clave bancaria por operación, una asociación por factura.
+function pagosBs(periodo=''){
+  return puede('admin')?(S.pagosHist||[]).filter(p=>p.fecha.startsWith(periodo)):[];
+}
+function prepararGrupo(d,rows){
+  if(!/^[A-Z0-9]{2,15}$/.test(d.banco)||!/^\d{4,24}$/.test(d.referencia)||!/^\d{4}-\d\d-\d\d$/.test(d.fecha)
+    ||new Date(d.fecha).toISOString().slice(0,10)!==d.fecha||d.fecha>hoyISO()||d.fuente!=='Binance'
+    ||![d.importeBs,d.tasaBsUSDT].every(n=>Number.isFinite(n)&&n>0&&n<=1e12&&Number(n.toFixed(2))===n)
+    ||!Array.isArray(d.facturas)||!d.facturas.length||d.facturas.length>80)throw Error('Revisa banco, referencia, fecha, tasa e importe.');
+  const ids=new Set();
+  let net=0,cost=0;
+  const facturas=d.facturas.map(f=>{
+    const arr=rows.filter(r=>r.numero===f.numero&&r.control===f.control&&r.rif===d.rif);
+    const r=arr[0];
+    if(arr.length!==1||!r.historicaBs||r._corteA||ids.has(r.id)||r.pagoClave||r.costosUSDT!=null||r.estadoPago!=='pagada'||r.netoBs!==f.netoBs||r.fecha>d.fecha||+r.saldoBs!==0)throw Error('Factura repetida, vinculada o con datos distintos.');
+    ids.add(r.id);
+    net+=Math.round(+r.netoBs*100);
+    let lineas=null;
+    if(f.costosUSDT!==null){
+      if(!Array.isArray(f.costosUSDT)||!f.costosUSDT.length)throw Error('Revisa los costos.');
+      lineas=f.costosUSDT.map(([pieza,cantidad,totalUSDT])=>{
+        if(typeof pieza!=='string'||!pieza.trim()||!Number.isSafeInteger(cantidad)||cantidad<=0||!Number.isFinite(totalUSDT)||totalUSDT<=0||Number(totalUSDT.toFixed(2))!==totalUSDT)throw Error('Costo o cantidad inválidos.');
+        cost+=Math.round(totalUSDT*100);
+        return {pieza,cantidad,totalUSDT};
+      });
+    }
+    return {id:r.id,numero:r.numero,lineas};
+  });
+  const clave='pagoBs-'+d.banco+'-'+d.referencia;
+  return {facturas,pago:{clave,pagoHistoricoBs:true,estado:'historico',saldo:0,fecha:d.fecha,banco:d.banco,referencia:d.referencia,rif:d.rif,importeBs:d.importeBs,tasaBsUSDT:d.tasaBsUSDT,fuente:d.fuente,numeros:facturas.map(f=>f.numero),pendientes:facturas.filter(f=>!f.lineas).map(f=>f.numero),netoBs:net/100,diferenciaBs:(Math.round(d.importeBs*100)-net)/100,costoConfirmadoUSDT:cost/100,estadoDiferencia:'Por aclarar'}};
+}
+function detalleGrupo(p){
+  return '<div class="card" style="margin:10px 0;padding:14px;line-height:1.6"><b>'+esc(p.banco)+' · '+esc(p.fecha.split('-').reverse().join('/'))+' · '+bs(p.importeBs)+'</b><br>Ref. '+esc(p.referencia)+' · Facturas '+esc(p.numeros.join(', '))+'<br>Neto según facturas '+bs(p.netoBs)+'<br>Diferencia por aclarar '+bs(p.diferenciaBs)+'<br>Binance '+money(p.tasaBsUSDT)+' Bs/USDT · Equivalente '+money(p.importeBs/p.tasaBsUSDT)+' USDT<br>Costos informados sin factura de compra: '+money(p.costoConfirmadoUSDT)+' USDT'+(p.pendientes.length?' · Costo pendiente: '+esc(p.pendientes.join(', ')):'')+'</div>';
+}
+function costoHist(r){
+  if(!r.pagoClave)return '';
+  const p=pagosBs().find(x=>x.clave===r.pagoClave);
+  return '<br>Pago único '+esc(p?.banco)+' · '+esc(p?.fecha)+' · Ref. '+esc(p?.referencia)+(r.costosUSDT?'<br>Costos internos sin factura de compra'+r.costosUSDT.map(l=>'<br>'+esc(l.pieza)+' × '+esc(l.cantidad)+' · '+money(l.totalUSDT)+' USDT en total').join(''):'<br>Costo pendiente');
+}
+async function cargarGrupo(file){
+  if(!file||!puede('admin'))return;
+  try{
+    if(file.size>150000)throw Error('Archivo demasiado grande.');
+    const d=JSON.parse(await file.text());
+    const {pago:p,facturas:fs}=prepararGrupo(d,historico());
+    const detalle=fs.map(f=>'<p><b>'+esc(f.numero)+'</b> · '+(f.lineas?f.lineas.map(l=>esc(l.pieza)+' × '+l.cantidad+' = '+money(l.totalUSDT)+' USDT').join(' · '):'Costo pendiente')+'</p>').join('');
+    openModal(modalHead('Revisar depósito único','Sin nuevas ventas, egresos ni cambios de inventario')+detalleGrupo(p)+detalle+'<button class="btn primary block" id="guardarGrupo">Vincular depósito y costos</button>');
+    const btn=$('guardarGrupo');
+    btn.onclick=async()=>{
+      btn.disabled=true;
+      try{
+        if(!puede('admin'))throw Error('Acceso restringido.');
+        const col=db.collection('ventas'), ref=col.doc(p.clave), refs=fs.map(f=>col.doc(f.id));
+        await db.runTransaction(async tx=>{
+          const [prev,...docs]=await Promise.all([ref,...refs].map(x=>tx.get(x)));
+          if(prev.exists)throw Error('Referencia bancaria ya registrada.');
+          const actual=prepararGrupo(d,docs.map(x=>({...x.data(),id:x.id})));
+          if(JSON.stringify(actual.pago)!==JSON.stringify(p))throw Error('Los importes cambiaron.');
+          tx.set(ref,{...p,por:auth.currentUser.uid,registrado:firebase.firestore.FieldValue.serverTimestamp()});
+          refs.forEach((x,i)=>tx.update(x,{pagoClave:p.clave,fechaPago:p.fecha,costosUSDT:fs[i].lineas,origenCosto:fs[i].lineas?'Titular, sin factura':'Pendiente',conciliacion:p.diferenciaBs?'Depósito vinculado, diferencia por aclarar':'Depósito vinculado'}));
+        });
+        const [saved,...docs]=await Promise.all([ref,...refs].map(x=>x.get({source:'server'})));
+        if(!saved.exists||jsonGrupo({...saved.data(),por:null,registrado:null})!==jsonGrupo({...p,por:null,registrado:null})||docs.some((x,i)=>x.data().pagoClave!==p.clave||jsonGrupo(x.data().costosUSDT)!==jsonGrupo(fs[i].lineas)))throw Error('Verifica la sincronización.');
+        openModal(modalHead('Depósito verificado en servidor')+detalleGrupo(p));
+      }catch(e){toast(e.message,true);btn.disabled=false;}
+    };
+  }catch(e){toast(e.message,true);}
+}
+
+function jsonGrupo(v){return JSON.stringify(corteComparar(v));}
+
 function histVista(rows){
   const sum=k=>bs(rows.reduce((a,r)=>a+Math.round(Number(r[k])*100),0)/100);
-  return '<p>'+rows.length+' facturas · Pagadas según titular · Conciliación bancaria pendiente</p><p>Facturado <b>'+sum('totalBs')+'</b><br>IVA retenido '+sum('retencionBs')+'<br>Neto '+sum('netoBs')+' · Saldo '+sum('saldoBs')+'</p>'+
-  rows.map(r=>'<div style="border-top:1px solid #8886;padding:12px 0"><b>'+esc(r.numero)+' · '+esc(r.fecha)+'</b> · '+esc(r.contactoNombre)+'<br>Control '+esc(r.control)+' · '+bs(+r.totalBs)+'<br>Retención '+esc(r.comprobante)+' · '+bs(+r.retencionBs)+'<br>Neto '+bs(+r.netoBs)+'</div>').join('');
+  return '<p>'+rows.length+' facturas · Pagadas según titular · '+rows.filter(r=>r.pagoClave).length+' vinculadas a depósitos</p><p>Facturado <b>'+sum('totalBs')+'</b><br>IVA retenido '+sum('retencionBs')+'<br>Neto '+sum('netoBs')+' · Saldo '+sum('saldoBs')+'</p>'+
+  rows.map(r=>'<div style="border-top:1px solid #8886;padding:12px 0"><b>'+esc(r.numero)+' · '+esc(r.fecha)+'</b> · '+esc(r.contactoNombre)+'<br>Control '+esc(r.control)+' · '+bs(+r.totalBs)+'<br>Retención '+esc(r.comprobante)+' · '+bs(+r.retencionBs)+'<br>Neto '+bs(+r.netoBs)+costoHist(r)+'</div>').join('');
 }
 function historico(mes='',q=''){
   if(!puede('admin'))return [];
@@ -4260,7 +4334,7 @@ function filaBs(r){
 }
 function histPanel(){
   if(!puede('admin'))return;
-  openModal(modalHead('Ventas históricas en Bs','Sin movimientos de caja ni de almacén')+histVista(S.historicasBs||[])+
+  openModal(modalHead('Ventas históricas en Bs','Sin movimientos de caja ni de almacén')+pagosBs().map(detalleGrupo).join('')+'<label class="f">Vincular pago histórico en JSON</label><input type="file" accept=".json" onchange="cargarGrupo(this.files[0])">'+histVista(historico())+
     '<label class="f">Cargar facturas pagadas en JSON</label><input type="file" accept=".json" onchange="histPreview(this.files[0])">');
 }
 async function histPreview(file){
@@ -4351,7 +4425,7 @@ function exportarRespaldo(){
     config: S.config,
     clientes: S.clientes, proveedores: S.proveedores, productos: S.productos,
     solicitudes: S.solicitudes, cotizaciones: S.cotizaciones, pedidos: S.pedidos, facturas: S.facturas, notas: S.notas,
-    ventasHistoricasBs: S.historicasBs||[], ventas: S.ventas, gastos: S.gastos, compras: S.compras, empleados: S.empleados, cuentas: S.cuentas
+    pagosHistoricosBs:pagosBs(), ventasHistoricasBs: S.historicasBs||[], ventas: S.ventas, gastos: S.gastos, compras: S.compras, empleados: S.empleados, cuentas: S.cuentas
   };
   // Las fechas de Firestore se convierten a texto legible
   const json = JSON.stringify(data, function(key){
@@ -4520,7 +4594,8 @@ async function exportarMesExcel(){
       for(const [concepto,k] of [['Facturado histórico','totalBs'],['IVA retenido histórico','retencionBs'],['Neto pagado por fecha de factura, sin conciliar','netoBs']])hResumen.push({Concepto:concepto,'Valor Bs':sumaHist(hb,k)});
     }
     add('Resumen', hResumen, [52,18,20]);
-    if(hb.length)add('Ventas Bs',hb.map(r=>({'Factura':r.numero,'Control':r.control,'Fecha':r.fecha,'Cliente':r.contactoNombre,'RIF':r.rif,'Total Bs':+r.totalBs,'Comprobante':r.comprobante,'IVA retenido Bs':+r.retencionBs,'Neto Bs':+r.netoBs,'Saldo Bs':+r.saldoBs,'Estado':r.estadoPago,'Conciliación':r.conciliacion})),[12,16,14,44,14,18,24,18,18,14,14,18]);
+    if(hb.length)add('Ventas Bs',hb.map(r=>({'Factura':r.numero,'Control':r.control,'Fecha':r.fecha,'Cliente':r.contactoNombre,'RIF':r.rif,'Total Bs':+r.totalBs,'Comprobante':r.comprobante,'IVA retenido Bs':+r.retencionBs,'Neto Bs':+r.netoBs,'Saldo Bs':+r.saldoBs,'Estado':r.estadoPago,'Conciliación':r.conciliacion,'Fecha pago':r.fechaPago||'','Costo interno USDT':r.costosUSDT?r.costosUSDT.reduce((a,l)=>a+l.totalUSDT,0):'Pendiente'})),[12,16,14,44,14,18,24,18,18,14,14,18]);
+    if(pagosBs(mes).length)add('Depósitos Bs',pagosBs(mes).map(p=>({'Fecha':p.fecha,'Banco':p.banco,'Referencia':p.referencia,'Facturas':p.numeros.join(', '),'Depósito Bs':p.importeBs,'Neto facturas Bs':p.netoBs,'Diferencia por aclarar Bs':p.diferenciaBs,'Tasa Binance Bs/USDT':p.tasaBsUSDT})),[14,12,20,40,20,20,28,25]);
     add(hb.length?'Ventas USD':'Ventas', hVentas, [10,11,28,24,12,10,11,12,11,11,10,12,22]);
     add('Abonos', hAbonos, [10,11,10,28,16,8,14,9,11,18,14,22]);
     add('Gastos', hGastos, [11,26,34,14,18,8,14,9,11,22]);
@@ -4794,6 +4869,13 @@ function renderReporte(){
     if(!porCobrar)$('repPorCobrar').textContent=bs(0)+(activas.length?' / '+usd(0):'');
     $('histRep').innerHTML=`<button class="histLine" onclick="verBs()"><span><b>${cant} · ${total}</b><small>Por fecha de factura. Neto confirmado por el titular, pendiente de conciliación bancaria.</small></span><strong>Ver facturas ›</strong></button>`;
   }
+  if(count && hb.some(r=>r.pagoClave)){
+    $('cobLabel').textContent=nPagos?'Neto facturas Bs / cobros USD':'Neto de facturas';
+    $('repGananciaSub').textContent=(ventasMes.length?'Solo USD · ':'')+'Costos internos: '+money(hb.reduce((s,r)=>s+(r.costosUSDT||[]).reduce((a,l)=>a+l.totalUSDT,0),0))+' USDT'+(hb.some(r=>!r.costosUSDT)?' · Incompletos':' · Margen por determinar');
+    $('histRep').querySelector('small').textContent='Por fecha de factura. '+hb.filter(r=>r.pagoClave).length+' vinculadas a depósitos. Ver detalle de la conciliación.';
+    $('cajaNota').textContent='Caja operativa USD · Depósitos en Bs por separado';
+  }
+  $('histRep').innerHTML+=pagosBs(repMes).map(detalleGrupo).join('');
   // Top clientes del mes (por monto vendido)
   const porCliente = {};
   ventasMes.forEach(v=>{
