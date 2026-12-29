@@ -706,6 +706,7 @@ input.f:focus, select.f:focus, textarea.f:focus, .search input:focus{
   <!-- ============ VENTAS ============ -->
   <section id="view-ventas" style="display:none">
     <div class="section-title"><h2>Cobranza</h2><small id="ventasResumen"></small></div>
+    <button class="btn block" id="histOpen" style="display:none" onclick="histPanel()">Ventas históricas en Bs</button>
     <div class="tabs" id="tabs-ventas">
       <button data-sub="porcobrar" class="active" onclick="setSubTab('ventas','porcobrar')"><svg fill="none" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Por cobrar</button>
       <button data-sub="caja" onclick="setSubTab('ventas','caja')"><svg fill="none" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2"/><path d="M3 12h18"/><path d="M8 4h8l1 4H7z"/></svg>Caja</button>
@@ -1216,7 +1217,8 @@ async function cortePanel(undo){
 }
 function listen(col, key, cb){
   db.collection(col).onSnapshot(snap=>{
-    S[key] = snap.docs.filter(d=>!corteOps.includes(col)||!d.data()._corteA).map(d=>{ const { _corteA, ...fields }=d.data();return {id:d.id,...fields}; });
+    if(col==="ventas")S.historicasBs=snap.docs.filter(d=>d.data().historicaBs&&!d.data()._corteA).map(d=>({id:d.id,...d.data()}));
+    S[key] = snap.docs.filter(d=>col!=="ventas"||!d.data().historicaBs).filter(d=>!corteOps.includes(col)||!d.data()._corteA).map(d=>{ const { _corteA, ...fields }=d.data();return {id:d.id,...fields}; });
     cb && cb();
     renderAll();
   }, e=>{ console.error(col, e); toast('Error de conexión con '+col, true); });
@@ -4200,7 +4202,69 @@ function waEstadoCuenta(clave){
   waSend(cli?.tel, txt);
 }
 
+
+// Ventas históricas liquidadas en Bs. Se excluyen del flujo de caja y del inventario.
+function histParse(rows){
+  if(!Array.isArray(rows)||!rows.length||rows.length>80)throw Error('Selecciona de 1 a 80 facturas.');
+  const seen=new Set(), cents=v=>{
+    if(typeof v!=='string'||!/^\d{1,11}\.\d{2}$/.test(v))throw Error('Importe inválido.');
+    return Number(v.replace('.',''));
+  };
+  return rows.map(r=>{
+    const rif=String(r.rif).replace(/[- ]/g,'').toUpperCase();
+    if(!/^[JVGEP]\d{9}$/.test(rif)||!/^\d{1,14}$/.test(r.numero)||!/^\d{2}-\d{7,12}$/.test(r.control)||!/^\d{4}-\d{2}-\d{6,14}$/.test(r.comprobante)
+      ||!/^\d{4}-\d\d-\d\d$/.test(r.fecha)||new Date(r.fecha).toISOString().slice(0,10)!==r.fecha||r.fecha>hoyISO()
+      ||r.moneda!=='Bs'||r.estadoPago!=='pagada'||r.saldoBs!=='0.00')throw Error('Revisa número, control, fecha, comprobante y estado pagado en Bs.');
+    const matches=S.clientes.filter(c=>String(c.rif).replace(/[- ]/g,'').toUpperCase()===rif);
+    if(matches.length!==1)throw Error('Verifica el RIF en Clientes.');
+    const total=cents(r.totalBs),ret=cents(r.retencionBs),net=cents(r.netoBs);
+    if(!total||ret+net!==total)throw Error('El neto y la retención no cuadran.');
+    for(const k of ['n'+Number(r.numero),'c'+r.control]){
+      if(seen.has(k))throw Error('Factura o control repetido.');
+      seen.add(k);
+    }
+    return {historicaBs:true,numero:String(r.numero),control:r.control,fecha:r.fecha,rif,contactoId:matches[0].id,contactoNombre:matches[0].nombre,moneda:'Bs',totalBs:r.totalBs,retencionBs:r.retencionBs,netoBs:r.netoBs,comprobante:r.comprobante,estadoPago:'pagada',saldoBs:'0.00',confirmacion:'Titular',conciliacion:'pendiente',estado:'historica',saldo:0};
+  });
+}
+function histVista(rows){
+  const sum=k=>bs(rows.reduce((a,r)=>a+Math.round(Number(r[k])*100),0)/100);
+  return '<p>'+rows.length+' facturas · Pagadas según titular · Conciliación bancaria pendiente</p><p>Facturado <b>'+sum('totalBs')+'</b><br>IVA retenido '+sum('retencionBs')+'<br>Neto '+sum('netoBs')+' · Saldo '+sum('saldoBs')+'</p>'+
+  rows.map(r=>'<div style="border-top:1px solid #8886;padding:12px 0"><b>'+esc(r.numero)+' · '+esc(r.fecha)+'</b> · '+esc(r.contactoNombre)+'<br>Control '+esc(r.control)+' · '+bs(+r.totalBs)+'<br>Retención '+esc(r.comprobante)+' · '+bs(+r.retencionBs)+'<br>Neto '+bs(+r.netoBs)+'</div>').join('');
+}
+function histPanel(){
+  if(!puede('admin'))return;
+  openModal(modalHead('Ventas históricas en Bs','Sin movimientos de caja ni de almacén')+histVista(S.historicasBs||[])+
+    '<label class="f">Cargar facturas pagadas en JSON</label><input type="file" accept=".json" onchange="histPreview(this.files[0])">');
+}
+async function histPreview(file){
+  if(!file||!puede('admin'))return;
+  try{
+    if(file.size>300000)throw Error('Archivo demasiado grande.');
+    const rows=histParse(JSON.parse(await file.text()));
+    openModal(modalHead('Revisar ventas históricas','El registro bloqueará la restauración directa del corte anterior.')+histVista(rows)+'<button class="btn primary block" id="histSave">Registrar facturas pagadas</button>');
+    const btn=$('histSave');
+    btn.onclick=async()=>{
+      btn.disabled=true;
+      try{
+        if(!puede('admin'))throw Error('Acceso restringido.');
+        const existing=await db.collection('ventas').get({source:'server'});
+        if(existing.docs.some(d=>{const x=d.data();return !x._corteA&&rows.some(r=>x.control===r.control||Number(x.numero)===Number(r.numero)||Number(x.facturaNum)===Number(r.numero))}))throw Error('Ya existe una factura o control del lote.');
+        const refs=rows.map(r=>db.collection('ventas').doc('histBs-'+Number(r.numero)));
+        await db.runTransaction(async tx=>{
+          const docs=await Promise.all(refs.map(ref=>tx.get(ref)));
+          if(docs.some(d=>d.exists))throw Error('El lote contiene facturas ya registradas.');
+          rows.forEach((r,i)=>tx.set(refs[i],{...r,por:auth.currentUser.uid,registrado:firebase.firestore.FieldValue.serverTimestamp()}));
+        });
+        const saved=await Promise.all(refs.map(ref=>ref.get({source:'server'})));
+        if(!saved.every((d,i)=>d.exists&&Object.entries(rows[i]).every(([k,v])=>d.data()[k]===v)))throw Error('Comprueba la sincronización antes de continuar.');
+        openModal(modalHead('Registro verificado en servidor')+histVista(saved.map(d=>d.data())));
+      }catch(e){toast(e.message,true);btn.disabled=false;}
+    };
+  }catch(e){toast(e.message,true);}
+}
+
 function renderVentas(){
+  if($('histOpen')) $('histOpen').style.display=puede('admin')?'':'none';
   const q = ($('qVentas')?.value||'').toLowerCase();
   const box = $('listVentas'); if(!box) return;
   // Chip superior: total por cobrar (saldo de ventas activas)
@@ -4260,7 +4324,7 @@ function exportarRespaldo(){
     config: S.config,
     clientes: S.clientes, proveedores: S.proveedores, productos: S.productos,
     solicitudes: S.solicitudes, cotizaciones: S.cotizaciones, pedidos: S.pedidos, facturas: S.facturas, notas: S.notas,
-    ventas: S.ventas, gastos: S.gastos, compras: S.compras, empleados: S.empleados, cuentas: S.cuentas
+    ventasHistoricasBs: S.historicasBs||[], ventas: S.ventas, gastos: S.gastos, compras: S.compras, empleados: S.empleados, cuentas: S.cuentas
   };
   // Las fechas de Firestore se convierten a texto legible
   const json = JSON.stringify(data, function(key){
