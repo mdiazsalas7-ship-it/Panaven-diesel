@@ -560,6 +560,14 @@ input.f:focus, select.f:focus, textarea.f:focus, .search input:focus{
 @media (prefers-reduced-motion: reduce){
   *{animation:none !important; transition:none !important}
 }
+#repBloque .stat{min-width:0;container-type:inline-size}
+#repBloque .stat b{font-size:clamp(14px,11cqw,24px);overflow-wrap:anywhere;white-space:pre-line;font-variant-numeric:tabular-nums}
+.histLine{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;text-align:left;font:inherit;color:inherit;background:white;border:1px solid var(--line);border-radius:12px;padding:12px 14px;width:100%;margin-bottom:9px;cursor:pointer}
+.histLine:hover{border-color:#3159df}
+.histLine small{display:block;color:var(--muted);margin-top:4px}
+.histLine strong{color:#2147ae}
+#repTopClientes .histRank span{white-space:normal;overflow-wrap:anywhere}
+@media(max-width:520px){.histRank{flex-wrap:wrap}}
 </style>
 </head>
 <body>
@@ -638,9 +646,9 @@ input.f:focus, select.f:focus, textarea.f:focus, .search input:focus{
     </div>
     <div class="stat-grid">
       <div class="stat"><small>Vendido</small><b id="repVendido">$ 0,00</b><span class="sub" id="repVendidoSub">—</span></div>
-      <div class="stat"><small>Cobrado</small><b id="repCobrado">$ 0,00</b><span class="sub" id="repCobradoSub">—</span></div>
+      <div class="stat"><small id="cobLabel">Cobrado</small><b id="repCobrado">$ 0,00</b><span class="sub" id="repCobradoSub">—</span></div>
       <div class="stat" onclick="go('gastos')"><small>Gastado</small><b id="repGastado">$ 0,00</b><span class="sub" id="repGastadoSub">—</span></div>
-      <div class="stat"><small>Caja del mes</small><b id="repCaja">$ 0,00</b><span class="sub">cobrado − gastado</span></div>
+      <div class="stat"><small>Caja del mes</small><b id="repCaja">$ 0,00</b><span class="sub" id="cajaNota">cobrado − gastado</span></div>
     </div>
     <div class="stat-grid" style="grid-template-columns:1fr 1fr">
       <div class="stat"><small>Ganancia del mes</small><b id="repGanancia">$ 0,00</b><span class="sub" id="repGananciaSub">—</span></div>
@@ -648,6 +656,7 @@ input.f:focus, select.f:focus, textarea.f:focus, .search input:focus{
         <small>Por cobrar (acumulado)</small><b id="repPorCobrar">$ 0,00</b><span class="sub" id="repPorCobrarSub">—</span>
       </div>
     </div>
+    <div id="histRep"></div>
     <button class="btn ghost block" style="margin:2px 0 12px" onclick="exportarMesExcel()">
       Descargar paquete del contador (Excel del mes) 📊
     </button>
@@ -3892,11 +3901,13 @@ function renderCotizar(){
       : `<div class="empty">No hay pedidos${q?' que coincidan':' todavía'}. Abre una cotización y pulsa <b>Crear pedido</b>.</div>`;
   } else if(S.sub.cotizar==='ventas'){
     const l = S.ventas.filter(d=>matches(d,q)).sort(byDate);
-    box.innerHTML = l.length ? l.map(d=>docRow(d,'vta')).join('')
+    const hb=historico('',q);
+    box.innerHTML = l.length||hb.length ? hb.map(filaBs).join('')+l.map(d=>docRow(d,'vta')).join('')
       : `<div class="empty">No hay ventas${q?' que coincidan':' todavía'}. Las ventas nacen al generar la nota de entrega o la factura de un pedido.</div>`;
   } else if(S.sub.cotizar==='facturas'){
     const l = S.facturas.filter(d=>matches(d,q)).sort(byDate);
-    box.innerHTML = l.length ? l.map(d=>docRow(d,'fac')).join('')
+    const hb=historico('',q);
+    box.innerHTML = l.length||hb.length ? hb.map(filaBs).join('')+l.map(d=>docRow(d,'fac')).join('')
       : `<div class="empty">No hay facturas${q?' que coincidan':' todavía'}. Se generan desde el pedido con el botón <b>Generar factura</b>.</div>`;
   } else {
     const l = S.notas.filter(d=>matches(d,q)).sort(byDate);
@@ -4231,6 +4242,22 @@ function histVista(rows){
   return '<p>'+rows.length+' facturas · Pagadas según titular · Conciliación bancaria pendiente</p><p>Facturado <b>'+sum('totalBs')+'</b><br>IVA retenido '+sum('retencionBs')+'<br>Neto '+sum('netoBs')+' · Saldo '+sum('saldoBs')+'</p>'+
   rows.map(r=>'<div style="border-top:1px solid #8886;padding:12px 0"><b>'+esc(r.numero)+' · '+esc(r.fecha)+'</b> · '+esc(r.contactoNombre)+'<br>Control '+esc(r.control)+' · '+bs(+r.totalBs)+'<br>Retención '+esc(r.comprobante)+' · '+bs(+r.retencionBs)+'<br>Neto '+bs(+r.netoBs)+'</div>').join('');
 }
+function historico(mes='',q=''){
+  if(!puede('admin'))return [];
+  return (S.historicasBs||[]).filter(r=>r.fecha.startsWith(mes)&&
+    [r.numero,r.control,r.rif,r.contactoNombre,r.fecha,r.comprobante].join(' ').toLowerCase().includes(q))
+    .sort((a,b)=>b.fecha.localeCompare(a.fecha)||b.numero.localeCompare(a.numero));
+}
+function sumaHist(rows,key){
+  return rows.reduce((a,r)=>a+Math.round(Number(r[key])*100),0)/100;
+}
+function verBs(numero){
+  const rows=numero?historico().filter(r=>r.numero===numero):historico(repMes);
+  if(rows.length)openModal(modalHead(numero?'Factura '+numero:mesLabel(repMes),'Ventas en bolívares · Fecha de factura')+histVista(rows));
+}
+function filaBs(r){
+  return `<button class="histLine" data-num="${esc(r.numero)}" onclick="verBs(this.dataset.num)"><span><b>Factura ${esc(r.numero)} · ${esc(r.fecha.split('-').reverse().join('/'))}</b><small>${esc(r.contactoNombre)}</small></span><span><strong>${bs(+r.totalBs)}</strong><small>Pagada · Histórico</small></span></button>`;
+}
 function histPanel(){
   if(!puede('admin'))return;
   openModal(modalHead('Ventas históricas en Bs','Sin movimientos de caja ni de almacén')+histVista(S.historicasBs||[])+
@@ -4488,8 +4515,13 @@ async function exportarMesExcel(){
       if(anchos) ws['!cols'] = anchos.map(w=>({wch:w}));
       XLSX.utils.book_append_sheet(wb, ws, nombre);
     };
-    add('Resumen', hResumen, [42,18]);
-    add('Ventas', hVentas, [10,11,28,24,12,10,11,12,11,11,10,12,22]);
+    const hb=historico(mes);
+    if(hb.length){
+      for(const [concepto,k] of [['Facturado histórico','totalBs'],['IVA retenido histórico','retencionBs'],['Neto pagado por fecha de factura, sin conciliar','netoBs']])hResumen.push({Concepto:concepto,'Valor Bs':sumaHist(hb,k)});
+    }
+    add('Resumen', hResumen, [52,18,20]);
+    if(hb.length)add('Ventas Bs',hb.map(r=>({'Factura':r.numero,'Control':r.control,'Fecha':r.fecha,'Cliente':r.contactoNombre,'RIF':r.rif,'Total Bs':+r.totalBs,'Comprobante':r.comprobante,'IVA retenido Bs':+r.retencionBs,'Neto Bs':+r.netoBs,'Saldo Bs':+r.saldoBs,'Estado':r.estadoPago,'Conciliación':r.conciliacion})),[12,16,14,44,14,18,24,18,18,14,14,18]);
+    add(hb.length?'Ventas USD':'Ventas', hVentas, [10,11,28,24,12,10,11,12,11,11,10,12,22]);
     add('Abonos', hAbonos, [10,11,10,28,16,8,14,9,11,18,14,22]);
     add('Gastos', hGastos, [11,26,34,14,18,8,14,9,11,22]);
     add('Compras', hCompras, [8,11,26,34,11,12,11,10,12]);
@@ -4744,6 +4776,24 @@ function renderReporte(){
         : 'margen sobre lo vendido (sin IVA)';
   }
 
+  const hb=historico(repMes), count=hb.length;
+  $('histRep').innerHTML='';
+  $('cobLabel').textContent='Cobrado';
+  $('cajaNota').textContent='cobrado − gastado';
+  if(count){
+    const total=bs(sumaHist(hb,'totalBs')), neto=bs(sumaHist(hb,'netoBs')), ret=bs(sumaHist(hb,'retencionBs'));
+    const cant=count+' factura'+(count===1?' pagada':'s pagadas');
+    $('repVendido').textContent=total+(ventasMes.length?'\n'+usd(vendido):'');
+    $('repVendidoSub').textContent=cant+' en Bs'+(ventasMes.length?' · '+ventasMes.length+' en USD':'');
+    $('cobLabel').textContent=nPagos?'Neto Bs / Cobrado USD':'Neto pagado';
+    $('repCobrado').textContent=neto+(nPagos?'\n'+usd(cobrado):'');
+    $('repCobradoSub').textContent='IVA retenido: '+ret+(nPagos?' · '+nPagos+' abonos en USD':'');
+    $('cajaNota').textContent='Sin movimientos históricos en Bs';
+    if(!ventasMes.length){gEl.textContent='Pendiente';gEl.style.color='';}
+    $('repGananciaSub').textContent=(ventasMes.length?'Solo USD · ':'')+'Faltan costos de las facturas en Bs';
+    if(!porCobrar)$('repPorCobrar').textContent=bs(0)+(activas.length?' / '+usd(0):'');
+    $('histRep').innerHTML=`<button class="histLine" onclick="verBs()"><span><b>${cant} · ${total}</b><small>Por fecha de factura. Neto confirmado por el titular, pendiente de conciliación bancaria.</small></span><strong>Ver facturas ›</strong></button>`;
+  }
   // Top clientes del mes (por monto vendido)
   const porCliente = {};
   ventasMes.forEach(v=>{
@@ -4755,6 +4805,11 @@ function renderReporte(){
     ? topC.map(([n,t])=>`<div class="rep-row"><span>${esc(n)}</span><b>${usd(t)}</b></div>`).join('')
     : '<div class="rep-row"><span>Sin ventas este mes</span></div>';
 
+  if(count){
+    const grupos=new Map();
+    hb.forEach(r=>grupos.set(r.contactoNombre,(grupos.get(r.contactoNombre)||0)+Math.round(+r.totalBs*100)));
+    $('repTopClientes').innerHTML=Array.from(grupos).sort((a,b)=>b[1]-a[1]).slice(0,5).map(([n,t])=>`<div class="rep-row histRank"><span>${esc(n)}</span><b>${bs(t/100)}</b></div>`).join('')+(topC.length?$('repTopClientes').innerHTML:'');
+  }
   // Top productos del mes (por monto, con su ganancia si el costo se conoce)
   const porProd = {};
   ventasMes.forEach(v=> (v.items||[]).forEach(i=>{
@@ -4770,8 +4825,10 @@ function renderReporte(){
     ? topP.map(([n,d])=>`<div class="rep-row"><span>${esc(n)} × ${money(d.cant)}</span>
         <b>${usd(d.monto)}${d.conCosto?` <small style="color:var(--ok); font-weight:700">+${usd(r2(d.gan))}</small>`:''}</b></div>`).join('')
     : '<div class="rep-row"><span>Sin ventas este mes</span></div>';
+  if(count&&!topP.length)$('repTopProductos').textContent='Falta el detalle de productos de las facturas en Bs.';
 }
 
+function actividadFecha(d){return d._t==='hist'?Date.parse(d.fecha+'T12:00:00-04:00'):(d.fecha?.seconds||0)*1000;}
 function renderInicio(){
   $('stClientes').textContent = S.clientes.length;
   $('stProveedores').textContent = S.proveedores.length;
@@ -4784,12 +4841,13 @@ function renderInicio(){
   $('hoyLabel').textContent = new Date().toLocaleDateString('es-VE',{weekday:'long', day:'numeric', month:'long'});
 
   const recent = [
+    ...historico().map(d=>({...d,_t:"hist"})),
     ...S.cotizaciones.map(d=>({...d,_t:'cot'})),
     ...S.pedidos.map(d=>({...d,_t:'ped'})),
     ...S.solicitudes.map(d=>({...d,_t:'sol'})),
     ...S.notas.map(d=>({...d,_t:'ne'}))
-  ].sort(byDate).slice(0,8);
-  $('recentList').innerHTML = recent.length ? recent.map(d=>docRow(d,d._t)).join('')
+  ].sort((a,b)=>actividadFecha(b)-actividadFecha(a)).slice(0,8);
+  $('recentList').innerHTML = recent.length ? recent.map(d=>d._t==='hist'?filaBs(d):docRow(d,d._t)).join('')
     : `<div class="empty">Aquí verás tus últimos documentos.<br>Empieza registrando clientes y proveedores en <b>Contactos</b>.</div>`;
 }
 
